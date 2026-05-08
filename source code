@@ -1,0 +1,333 @@
+#define BLYNK_TEMPLATE_ID "TMPL3z-hfHjK4"
+#define BLYNK_TEMPLATE_NAME "Smart LPG Regulator"
+#define BLYNK_AUTH_TOKEN "sz_c2BlebfXtbWsQ7ROXvdLa0YjleFyx"
+
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "HX711.h"
+
+// -------- WIFI --------
+char ssid[] = "praveen";
+char pass[] = "21121221";
+
+BlynkTimer timer;
+
+// -------- OLED --------
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// -------- HX711 --------
+#define HX711_DT 19
+#define HX711_SCK 18
+HX711 scale;
+
+// -------- MQ SENSOR --------
+#define MQ_PIN 34
+
+// -------- BUZZER + RELAY --------
+#define BUZZER_PIN 25
+#define RELAY_PIN 26
+
+bool relayActiveLow = true;
+
+// -------- SETTINGS --------
+float emptyCylinderWeight = 15.0;
+float fullGasWeight = 14.2;
+float calibrationFactor = -7050.0;
+
+int gasLeakThreshold = 3500;
+int lowGasPercent = 15;
+
+// -------- VALUES --------
+float totalWeight = 0;
+float gasWeight = 0;
+int gasPercent = 0;
+int gasADC = 0;
+bool leakDetected = false;
+
+float lastGasWeight = 0;
+float consumptionRate = 0;
+
+unsigned long lastRateTime = 0;
+
+String systemStatus = "NORMAL";
+bool regulatorOpen = true;
+
+// -------- OUTPUT CONTROL --------
+void buzzerOn() {
+  digitalWrite(BUZZER_PIN, HIGH);
+}
+
+void buzzerOff() {
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void setRegulator(bool openState) {
+  regulatorOpen = openState;
+
+  if (relayActiveLow) {
+    digitalWrite(RELAY_PIN, openState ? HIGH : LOW);
+  } else {
+    digitalWrite(RELAY_PIN, openState ? LOW : HIGH);
+  }
+}
+
+// -------- READ SENSORS --------
+void readSensors() {
+  totalWeight = scale.get_units(5);
+
+  gasWeight = totalWeight - emptyCylinderWeight;
+  if (gasWeight < 0) gasWeight = 0;
+  if (gasWeight > fullGasWeight) gasWeight = fullGasWeight;
+
+  gasPercent = (gasWeight / fullGasWeight) * 100.0;
+  gasPercent = constrain(gasPercent, 0, 100);
+
+  gasADC = analogRead(MQ_PIN);
+  leakDetected = gasADC > gasLeakThreshold;
+
+  unsigned long now = millis();
+
+  if (lastRateTime == 0) {
+    lastRateTime = now;
+    lastGasWeight = gasWeight;
+  }
+
+  if (now - lastRateTime >= 60000) {
+    float hours = (now - lastRateTime) / 3600000.0;
+    consumptionRate = (lastGasWeight - gasWeight) / hours;
+
+    if (consumptionRate < 0) consumptionRate = 0;
+
+    lastGasWeight = gasWeight;
+    lastRateTime = now;
+  }
+
+  if (leakDetected) {
+    systemStatus = "GAS LEAK!";
+    buzzerOn();
+    setRegulator(false);
+  } 
+  else if (gasPercent <= lowGasPercent) {
+    systemStatus = "LOW LPG";
+    buzzerOn();
+    setRegulator(true);
+  } 
+  else {
+    systemStatus = "NORMAL";
+    buzzerOff();
+    setRegulator(true);
+  }
+}
+
+// -------- SERIAL --------
+void printSerial() {
+  Serial.println("===== SMART LPG REGULATOR =====");
+
+  Serial.print("Total Weight: ");
+  Serial.print(totalWeight, 2);
+  Serial.println(" kg");
+
+  Serial.print("Gas Weight: ");
+  Serial.print(gasWeight, 2);
+  Serial.println(" kg");
+
+  Serial.print("Gas Level: ");
+  Serial.print(gasPercent);
+  Serial.println(" %");
+
+  Serial.print("MQ ADC: ");
+  Serial.println(gasADC);
+
+  Serial.print("Leak: ");
+  Serial.println(leakDetected ? "YES" : "NO");
+
+  Serial.print("Consumption Rate: ");
+  Serial.print(consumptionRate, 3);
+  Serial.println(" kg/hr");
+
+  Serial.print("Regulator: ");
+  Serial.println(regulatorOpen ? "OPEN" : "CLOSED");
+
+  Serial.print("Status: ");
+  Serial.println(systemStatus);
+
+  Serial.print("Blynk: ");
+  Serial.println(Blynk.connected() ? "CONNECTED" : "NOT CONNECTED");
+
+  Serial.println("===============================\n");
+}
+
+// -------- OLED GRAPHICS --------
+void drawCylinder(int x, int y, int percent) {
+  display.drawRoundRect(x, y, 30, 48, 5, WHITE);
+  display.drawRect(x + 9, y - 5, 12, 5, WHITE);
+
+  int fillHeight = map(percent, 0, 100, 0, 44);
+  int fillY = y + 46 - fillHeight;
+
+  display.fillRoundRect(x + 3, fillY, 24, fillHeight, 3, WHITE);
+}
+
+void drawWifiIcon(int x, int y) {
+  if (WiFi.status() == WL_CONNECTED) {
+    display.drawCircle(x, y, 2, WHITE);
+    display.drawCircle(x, y, 5, WHITE);
+    display.drawCircle(x, y, 8, WHITE);
+    display.fillCircle(x, y, 1, WHITE);
+  } else {
+    display.drawLine(x - 6, y - 6, x + 6, y + 6, WHITE);
+    display.drawLine(x + 6, y - 6, x - 6, y + 6, WHITE);
+  }
+}
+
+void updateOLED() {
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+
+  drawCylinder(2, 14, gasPercent);
+  drawWifiIcon(118, 8);
+
+  display.setTextSize(2);
+  display.setCursor(40, 0);
+  display.print(gasPercent);
+  display.print("%");
+
+  display.setTextSize(1);
+
+  display.setCursor(40, 20);
+  display.print("Gas:");
+  display.print(gasWeight, 1);
+  display.print("kg");
+
+  display.setCursor(40, 31);
+  display.print("MQ:");
+  display.print(gasADC);
+
+  display.setCursor(40, 42);
+  display.print("Leak:");
+  display.print(leakDetected ? "YES" : "NO");
+
+  display.setCursor(40, 53);
+  display.print(regulatorOpen ? "OPEN" : "CLOSE");
+
+  if (leakDetected) {
+    display.fillRect(0, 0, 128, 12, WHITE);
+    display.setTextColor(BLACK);
+    display.setCursor(20, 2);
+    display.print("GAS LEAK ALERT");
+    display.setTextColor(WHITE);
+  }
+
+  display.display();
+}
+
+// -------- BLYNK SEND --------
+void sendToBlynk() {
+  if (Blynk.connected()) {
+    Blynk.virtualWrite(V0, totalWeight);
+    Blynk.virtualWrite(V1, gasPercent);
+    Blynk.virtualWrite(V2, leakDetected ? 1 : 0);
+    Blynk.virtualWrite(V3, gasADC);
+    Blynk.virtualWrite(V4, consumptionRate);
+    Blynk.virtualWrite(V5, systemStatus);
+    Blynk.virtualWrite(V6, regulatorOpen ? 1 : 0);
+  }
+}
+
+// -------- BLYNK SWITCH CONTROL --------
+BLYNK_WRITE(V6) {
+  int value = param.asInt();
+
+  if (!leakDetected) {
+    setRegulator(value == 1);
+    systemStatus = value ? "MANUAL OPEN" : "MANUAL CLOSE";
+  } else {
+    setRegulator(false);
+    systemStatus = "GAS LEAK!";
+    Blynk.virtualWrite(V6, 0);
+  }
+}
+
+// -------- CONNECTION --------
+void monitorConnections() {
+  static unsigned long lastTry = 0;
+
+  if (millis() - lastTry >= 3000) {
+    lastTry = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.begin(ssid, pass);
+    }
+
+    if (WiFi.status() == WL_CONNECTED && !Blynk.connected()) {
+      Blynk.connect(1000);
+    }
+  }
+}
+
+BLYNK_CONNECTED() {
+  Serial.println("[BLYNK] Connected");
+}
+
+// -------- SETUP --------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  buzzerOff();
+  setRegulator(true);
+
+  Wire.begin(21, 22);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED failed");
+    while (1);
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+  display.println("Smart LPG Booting");
+  display.display();
+
+  scale.begin(HX711_DT, HX711_SCK);
+  scale.set_scale(calibrationFactor);
+  scale.tare();
+
+  analogReadResolution(12);
+
+  WiFi.begin(ssid, pass);
+  Blynk.config(BLYNK_AUTH_TOKEN);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.connect(1000);
+  }
+
+  timer.setInterval(1000L, readSensors);
+  timer.setInterval(1000L, updateOLED);
+  timer.setInterval(2000L, printSerial);
+  timer.setInterval(2000L, sendToBlynk);
+
+  Serial.println("Smart LPG Regulator Started");
+}
+
+// -------- LOOP --------
+void loop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.run();
+  }
+
+  timer.run();
+  monitorConnections();
+}
